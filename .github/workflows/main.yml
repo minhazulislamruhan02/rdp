@@ -1,0 +1,226 @@
+
+name: RDP
+
+on:
+  workflow_dispatch:
+
+jobs:
+  secure-rdp:
+    runs-on: windows-latest
+    timeout-minutes: 360
+
+    steps:
+      # 1. Configure Windows RDP
+      - name: Configure Core RDP Settings
+        shell: pwsh
+        run: |
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' `
+            -Name "fDenyTSConnections" -Value 0 -Force
+
+          # Enable Network Level Authentication
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
+            -Name "UserAuthentication" -Value 1 -Force
+
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
+            -Name "SecurityLayer" -Value 1 -Force
+
+          # Allow RDP only through Tailscale
+          Get-NetFirewallRule -DisplayName "RDP-Tailscale" `
+            -ErrorAction SilentlyContinue |
+            Remove-NetFirewallRule
+
+          New-NetFirewallRule `
+            -DisplayName "RDP-Tailscale" `
+            -Direction Inbound `
+            -Action Allow `
+            -Protocol TCP `
+            -LocalPort 3389 `
+            -RemoteAddress 100.64.0.0/10
+
+          Restart-Service -Name TermService -Force
+
+          Write-Host "RDP configured successfully."
+
+      # 2. Create RDP User With Custom Password
+      - name: Create RDP User with Secure Password
+        shell: pwsh
+        env:
+          RDP_PASSWORD: ${{ secrets.RDP_PASSWORD }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:RDP_PASSWORD)) {
+            throw "RDP_PASSWORD secret is missing."
+          }
+
+          if ($env:RDP_PASSWORD.Length -lt 12) {
+            throw "Password must contain at least 12 characters."
+          }
+
+          # Mask password in GitHub Actions logs
+          Write-Output "::add-mask::$env:RDP_PASSWORD"
+
+          $securePass = ConvertTo-SecureString `
+            $env:RDP_PASSWORD -AsPlainText -Force
+
+          $existingUser = Get-LocalUser -Name "RDP" `
+            -ErrorAction SilentlyContinue
+
+          if ($existingUser) {
+            Set-LocalUser -Name "RDP" -Password $securePass
+            Write-Host "Existing RDP user password updated."
+          }
+          else {
+            New-LocalUser -Name "RDP" `
+              -Password $securePass `
+              -AccountNeverExpires
+
+            Write-Host "New RDP user created."
+          }
+
+          Add-LocalGroupMember -Group "Administrators" `
+            -Member "RDP" -ErrorAction SilentlyContinue
+
+          Add-LocalGroupMember -Group "Remote Desktop Users" `
+            -Member "RDP" -ErrorAction SilentlyContinue
+
+          Write-Host "RDP credentials configured successfully."
+
+      # 3. Install Tailscale
+      - name: Install Tailscale
+        shell: pwsh
+        run: |
+          $tsUrl = "https://pkgs.tailscale.com/stable/tailscale-setup-1.82.0-amd64.msi"
+          $installerPath = "$env:TEMP\tailscale.msi"
+
+          Invoke-WebRequest -Uri $tsUrl -OutFile $installerPath
+
+          Start-Process msiexec.exe `
+            -ArgumentList "/i", "`"$installerPath`"", "/quiet", "/norestart" `
+            -Wait
+
+          Remove-Item $installerPath -Force
+
+          $tsExe = "$env:ProgramFiles\Tailscale\tailscale.exe"
+
+          if (-not (Test-Path $tsExe)) {
+            throw "Tailscale installation failed."
+          }
+
+          Write-Host "Tailscale installed successfully."
+
+      # 4. Connect Tailscale
+      - name: Establish Tailscale Connection
+        shell: pwsh
+        env:
+          TS_AUTH_KEY: ${{ secrets.TAILSCALE_AUTH_KEY }}
+        run: |
+          $tsExe = "$env:ProgramFiles\Tailscale\tailscale.exe"
+
+          if ([string]::IsNullOrWhiteSpace($env:TS_AUTH_KEY)) {
+            throw "TAILSCALE_AUTH_KEY secret is missing."
+          }
+
+          & $tsExe up `
+            "--authkey=$($env:TS_AUTH_KEY)" `
+            "--hostname=gh-runner-$env:GITHUB_RUN_ID"
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "Tailscale authentication failed."
+          }
+
+          $tsIP = $null
+
+          for ($i = 0; $i -lt 20; $i++) {
+            $result = & $tsExe ip -4 2>$null
+
+            if ($LASTEXITCODE -eq 0 -and $result) {
+              $tsIP = ($result | Select-Object -First 1).Trim()
+            }
+
+            if ($tsIP) {
+              break
+            }
+
+            Start-Sleep -Seconds 5
+          }
+
+          if (-not $tsIP) {
+            throw "Tailscale IP not assigned."
+          }
+
+          "TAILSCALE_IP=$tsIP" >> $env:GITHUB_ENV
+
+          Write-Host "Tailscale IP: $tsIP"
+
+      # 5. Enable Bangladesh Exit Node
+      - name: Enable Bangladesh Exit Node
+        shell: pwsh
+        env:
+          EXIT_NODE: ${{ secrets.EXIT_NODE }}
+        run: |
+          $tsExe = "$env:ProgramFiles\Tailscale\tailscale.exe"
+
+          if ([string]::IsNullOrWhiteSpace($env:EXIT_NODE)) {
+            throw "EXIT_NODE secret is missing."
+          }
+
+          Write-Host "Enabling Bangladesh Exit Node..."
+
+          & $tsExe set "--exit-node=$($env:EXIT_NODE)"
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "Failed to enable Exit Node."
+          }
+
+          Start-Sleep -Seconds 10
+
+          Write-Host "Checking public IP..."
+
+          $publicIP = Invoke-RestMethod `
+            -Uri "https://api.ipify.org" `
+            -TimeoutSec 30
+
+          Write-Host "Current Public IP: $publicIP"
+
+      # 6. Verify RDP
+      - name: Verify RDP Accessibility
+        shell: pwsh
+        run: |
+          Write-Host "Tailscale IP: $env:TAILSCALE_IP"
+
+          $listener = Get-NetTCPConnection `
+            -State Listen `
+            -LocalPort 3389 `
+            -ErrorAction SilentlyContinue
+
+          if (-not $listener) {
+            throw "RDP port 3389 is not listening."
+          }
+
+          Write-Host "RDP listener detected."
+
+          $testResult = Test-NetConnection `
+            -ComputerName $env:TAILSCALE_IP `
+            -Port 3389 `
+            -WarningAction SilentlyContinue
+
+          if (-not $testResult.TcpTestSucceeded) {
+            throw "TCP connection to RDP port 3389 failed."
+          }
+
+          Write-Host "RDP connectivity successful!"
+
+      # 7. Maintain Connection
+      - name: Maintain Connection
+        shell: pwsh
+        run: |
+          Write-Host ""
+          Write-Host "========== RDP ACCESS =========="
+          Write-Host "Address: $env:TAILSCALE_IP"
+          Write-Host "Username: RDP"
+          Write-Host "Password: Configured using GitHub Secret"
+          Write-Host "================================"
+
+          while ($true) {
+            Write-Host "[$(Get-Date)] RDP Active"
+            Start-Sleep -Seconds 300
+          }
